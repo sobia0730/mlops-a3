@@ -1,0 +1,3 @@
+[flake8]
+exclude = .venv,.git,.test-runs,__pycache__,models,secrets
+max-line-length = 119

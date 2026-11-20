@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+.pytest_cache/
+models/
+.env
+*.pyc
+.test-runs/
+.env.compose
+secrets/
+
+# Local environment variants; sanitized examples remain trackable.
+.env.*
+!.env.example
+!.env.compose.example
+
+# Root-local datasets and runtime logs.
+/data/
+/datasets/
+logs/
+airflow-logs/
+*.log
+*.log.*
+
+# Local credentials and tooling configuration.
+.aws/
+.codex/
+.agents/

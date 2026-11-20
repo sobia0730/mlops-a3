@@ -1,0 +1,306 @@
+name: mlops-a3-stage2
+
+x-airflow-common: &airflow-common
+  image: ${AIRFLOW_IMAGE:-apache/airflow:3.4.0-python3.12@sha256:818f94affc5bd7ce0be0cc04f2ace09aa8382e65190a73a08881229ff32700cb}
+  profiles: [airflow]
+  user: "50000:0"
+  init: true
+  restart: "no"
+  stop_grace_period: 60s
+  environment: &airflow-environment
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "1"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1"
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+    AIRFLOW__DAG_PROCESSOR__MIN_FILE_PROCESS_INTERVAL: "60"
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: student:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /run/secrets/airflow_passwords
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "False"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: cat /run/secrets/airflow_db_url
+    AIRFLOW__DATABASE__SQL_ALCHEMY_POOL_SIZE: "2"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_MAX_OVERFLOW: "1"
+    AIRFLOW__CORE__FERNET_KEY_CMD: cat /run/secrets/fernet_key
+    AIRFLOW__API_AUTH__JWT_SECRET_CMD: cat /run/secrets/jwt_secret
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "True"
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    AIRFLOW__LOGGING__COLORED_CONSOLE_LOG: "False"
+    AIRFLOW__LOGGING__MASK_SECRETS_IN_LOGS: "True"
+    BTC_PIPELINE_PHASE2_ENABLED: "false"
+    PYTHONDONTWRITEBYTECODE: "1"
+    OMP_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+  secrets:
+    - airflow_db_url
+    - fernet_key
+    - jwt_secret
+    - airflow_passwords
+  volumes:
+    - &airflow-dags-mount
+      type: bind
+      source: ./dags
+      target: /opt/airflow/dags
+      read_only: true
+      bind:
+        create_host_path: false
+    - &airflow-logs-mount airflow-logs:/opt/airflow/logs
+    - &airflow-models-mount
+      type: bind
+      source: ./models
+      target: /app/models
+      read_only: true
+      bind:
+        create_host_path: false
+  networks: [metadata, pipeline]
+  logging:
+    driver: local
+    options:
+      max-size: 5m
+      max-file: "3"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-bookworm@sha256:a49f7438ba03589f9b1ca062f2da82e899b48ea1dc50d2449fa09a70be83ebca}
+    profiles: [airflow]
+    restart: "no"
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_DB: airflow
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: [postgres, -c, shared_buffers=32MB, -c, max_connections=30, -c, work_mem=2MB]
+    secrets: [postgres_password]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [metadata]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U airflow -d airflow"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "3"
+
+  airflow-init:
+    <<: *airflow-common
+    command: [airflow, db, migrate]
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1
+    healthcheck:
+      disable: true
+
+  airflow-api-server:
+    <<: *airflow-common
+    environment:
+      <<: *airflow-environment
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/auth/airflow-passwords.json
+    volumes:
+      - *airflow-dags-mount
+      - *airflow-logs-mount
+      - *airflow-models-mount
+      - type: bind
+        source: ./secrets/airflow-auth
+        target: /opt/airflow/auth
+        read_only: false
+        bind:
+          create_host_path: false
+    depends_on: &airflow-ready
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    command: [airflow, api-server, --host, 0.0.0.0, --port, "8080", --workers, "1"]
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1
+    ports:
+      - "127.0.0.1:${AIRFLOW_UI_PORT:-8080}:8080"
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/api/v2/monitor/health',timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    depends_on: *airflow-ready
+    command: [airflow, dag-processor]
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; h=json.load(urllib.request.urlopen('http://airflow-api-server:8080/api/v2/monitor/health',timeout=5)); assert h['dag_processor']['status']=='healthy'"]
+      interval: 45s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    environment:
+      <<: *airflow-environment
+      BTC_WORKER_URL: http://worker:8081
+      BTC_WORKER_TOKEN_FILE: /run/secrets/worker_token
+      BTC_RELOAD_URL: http://api:5000
+      BTC_RELOAD_TOKEN_FILE: /run/secrets/model_reload_token
+    secrets:
+      - airflow_db_url
+      - fernet_key
+      - jwt_secret
+      - airflow_passwords
+      - worker_token
+      - model_reload_token
+    depends_on: *airflow-ready
+    command: [airflow, scheduler]
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8974/health',timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+  api:
+    image: btc-api:phase3-build-20261120-1433
+    pull_policy: never
+    profiles: [api, phase2]
+    init: true
+    restart: "no"
+    read_only: true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,size=32m
+    environment:
+      ARTIFACT_ROOT: /app/models
+      MODEL_VERSION: ${MODEL_VERSION:-20261118T202426Z-9d0c0ad7}
+      FORECAST_DATA_PATH: ${FORECAST_DATA_PATH:-data/processed/20261118T202249Z-2c17cd65/btc_usd_daily.csv}
+      MODEL_STATE_FILE: /run/model-state/deployment.json
+      MODEL_RELOAD_TOKEN_FILE: /run/secrets/model_reload_token
+      PORT: "5000"
+      LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-5002}:5000"
+    volumes:
+      - type: bind
+        source: ./models
+        target: /app/models
+        read_only: true
+        bind:
+          create_host_path: false
+      - model-state:/run/model-state
+    secrets: [model_reload_token]
+    networks: [pipeline]
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "3"
+
+  worker:
+    image: btc-api:phase3-build-20261120-1433
+    pull_policy: never
+    profiles: [phase2]
+    init: true
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    environment:
+      ARTIFACT_ROOT: /app/models
+      PIPELINE_STORE: /app/pipeline
+      WORKER_TOKEN_FILE: /run/secrets/worker_token
+      PORT: "8081"
+      LOG_LEVEL: INFO
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    command:
+      - python
+      - -m
+      - gunicorn
+      - --config
+      - gunicorn.conf.py
+      - --bind
+      - 0.0.0.0:8081
+      - --workers
+      - "1"
+      - --threads
+      - "1"
+      - --timeout
+      - "1140"
+      - src.worker_service:create_worker_app()
+    volumes:
+      - type: bind
+        source: ./models
+        target: /app/models
+        read_only: false
+        bind:
+          create_host_path: false
+      - pipeline-data:/app/pipeline
+    secrets: [worker_token]
+    networks: [pipeline]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8081/internal/v1/health',timeout=3); assert r.status==200"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "3"
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres-password
+  airflow_db_url:
+    file: ./secrets/airflow-db-url
+  fernet_key:
+    file: ./secrets/fernet-key
+  jwt_secret:
+    file: ./secrets/jwt-secret
+  airflow_passwords:
+    file: ./secrets/airflow-passwords.json
+  worker_token:
+    file: ./secrets/worker-token
+  model_reload_token:
+    file: ./secrets/model-reload-token
+
+volumes:
+  postgres-data:
+  airflow-logs:
+  pipeline-data:
+  model-state:
+
+networks:
+  metadata:
+    internal: true
+  pipeline:

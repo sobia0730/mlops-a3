@@ -1,0 +1,68 @@
+name: BTC CI and GHCR publishing
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BTC_PIPELINE_PHASE2_ENABLED: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13.6"
+      - name: Install development dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Validate dependencies
+        run: python -m pip check
+      - name: Check workflow configuration
+        run: python scripts/validate_ci.py
+      - name: Lint
+        run: python -m flake8 app src dags tests scripts gunicorn.conf.py
+      - name: Synthetic unit and API tests
+        run: python -m pytest -q
+      - name: Build production image
+        run: docker build -f app/Dockerfile -t btc-api:ci .
+      - name: Isolated synthetic container smoke test
+        run: python scripts/ci_smoke.py --image btc-api:ci
+
+  publish:
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set lowercase GHCR image name
+        shell: bash
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and publish SHA and latest tags
+        run: |
+          docker build -f app/Dockerfile --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+      - name: Remove registry login
+        if: always()
+        run: docker logout ghcr.io
