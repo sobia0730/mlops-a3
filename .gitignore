@@ -25,3 +25,6 @@ airflow-logs/
 .aws/
 .codex/
 .agents/
+
+# Human activation approvals must never be committed.
+/approvals/

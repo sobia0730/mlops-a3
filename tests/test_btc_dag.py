@@ -23,7 +23,8 @@ STAGES = ["prepare_run", "fetch", "validate_preprocess", "engineer_features",
 class DagSourceChecks(unittest.TestCase):
     def test_no_heavy_project_imports(self):
         tree = ast.parse(DAG_FILE.read_text(encoding="utf-8"))
-        allowed = {"datetime", "os", "airflow", "btc_pipeline_contract", "btc_worker_client"}
+        allowed = {"datetime", "os", "airflow", "btc_pipeline_contract", "btc_worker_client",
+                   "btc_activation_approval"}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 self.assertIn(node.module.split(".")[0], allowed)
@@ -112,11 +113,24 @@ class RealAirflowDagChecks(unittest.TestCase):
         self.assertEqual(result, {"stage": "fetch"})
         worker.assert_called_once_with("fetch", context)
         with patch.object(self.module, "PHASE2_ENABLED", True), \
+             patch.object(self.module, "get_current_context", return_value={"ti": ti}), \
+             patch.object(self.module, "verify_activation_approval", return_value="candidate-version") as approve, \
              patch.object(self.module, "reload_candidate", return_value={"ready": True}) as reload_api:
             result = self.dag.get_task("activate_registered_candidate").python_callable(
                 {"model_version": "candidate-version"})
         self.assertEqual(result, {"ready": True})
+        approve.assert_called_once_with({"model_version": "candidate-version"}, context)
         reload_api.assert_called_once_with("candidate-version")
+
+    def test_enabled_activation_requires_independent_approval(self):
+        ti = SimpleNamespace(xcom_pull=lambda task_ids: {})
+        with patch.object(self.module, "PHASE2_ENABLED", True), \
+             patch.object(self.module, "get_current_context", return_value={"ti": ti}), \
+             patch.object(self.module, "verify_activation_approval", side_effect=ValueError("denied")), \
+             patch.object(self.module, "reload_candidate") as reload_api:
+            with self.assertRaises(ValueError):
+                self.dag.get_task("activate_registered_candidate").python_callable({"model_version": "candidate"})
+        reload_api.assert_not_called()
 
 
 if __name__ == "__main__":

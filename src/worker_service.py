@@ -83,28 +83,48 @@ def _training_process(store, context, result_queue):
 
 
 def _run_training_separately(store, context):
+    deadline = int(os.environ.get("TRAINING_DEADLINE_SECONDS", "900"))
+    if not 1 <= deadline <= 1000:
+        raise ValueError("Training deadline must be between 1 and 1000 seconds")
     process_context = multiprocessing.get_context("spawn")
     result_queue = process_context.Queue()
     process = process_context.Process(
         target=_training_process, args=(str(store), context, result_queue))
-    process.start()
-    process.join()
+    started = False
     try:
-        succeeded, result = result_queue.get(timeout=1)
-    except Empty as exc:
-        raise WorkerError("Training process exited without a result") from exc
+        process.start()
+        started = True
+        process.join(timeout=deadline)
+        if process.is_alive():
+            raise WorkerError("Training deadline exceeded")
+        if process.exitcode != 0:
+            raise WorkerError("Training process failed")
+        try:
+            succeeded, result = result_queue.get(timeout=1)
+        except Empty as exc:
+            raise WorkerError("Training process exited without a result") from exc
+        if not succeeded:
+            if result == "RunBusy":
+                raise RunBusy("Worker already has an active job")
+            if result == "RunConflict":
+                raise RunConflict("Training stage conflicts with durable run state")
+            raise WorkerError(f"Training stage failed ({result})")
+        return result
     finally:
-        result_queue.close()
-        result_queue.join_thread()
-    if process.exitcode != 0:
-        raise WorkerError("Training process failed")
-    if not succeeded:
-        if result == "RunBusy":
-            raise RunBusy("Worker already has an active job")
-        if result == "RunConflict":
-            raise RunConflict("Training stage conflicts with durable run state")
-        raise WorkerError(f"Training stage failed ({result})")
-    return result
+        try:
+            if started and process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
+                if process.is_alive():
+                    raise WorkerError("Training child cleanup failed")
+            process.close()
+        finally:
+            # Never wait indefinitely for a failed child/queue feeder thread.
+            result_queue.cancel_join_thread()
+            result_queue.close()
 
 
 def create_worker_app(config=None):

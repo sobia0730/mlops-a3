@@ -1,0 +1,56 @@
+# Standalone opt-in configuration. Never merge into the live Compose stack.
+name: btc-isolated-assessment
+services:
+  assessment:
+    profiles: [assessment]
+    image: btc-api:phase3-build-20261120-1433
+    pull_policy: never
+    container_name: btc-assessment-${ASSESSMENT_ID:?Choose a unique 12-character lowercase hex ID}
+    labels:
+      com.mlops.assessment: "true"
+    user: "10001:10001"
+    init: true
+    restart: "no"
+    read_only: true
+    network_mode: none
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    environment:
+      ASSESSMENT_ID: ${ASSESSMENT_ID:?Choose a unique 12-character lowercase hex ID}
+      PIPELINE_STORE: /app/pipeline
+      ARTIFACT_ROOT: /app/pipeline
+      TRAINING_DEADLINE_SECONDS: "900"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    # Explicit approval at invocation is also required: no work on a bare 'up'.
+    command: [python, -m, src.assessment_runner]
+    healthcheck:
+      disable: true
+    volumes:
+      - type: bind
+        source: ./src
+        target: /app/src
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ASSESSMENT_DATA_FILE:?Choose an existing approved historical CSV}
+        target: /assessment-input/history.csv
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: assessment-output
+        target: /app/pipeline
+        volume:
+          nocopy: false
+
+volumes:
+  assessment-output:
+    name: btc-isolated-assessment-output-${ASSESSMENT_ID:?Choose a unique 12-character lowercase hex ID}

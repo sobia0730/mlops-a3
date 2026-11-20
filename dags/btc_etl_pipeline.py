@@ -12,6 +12,7 @@ from airflow.timetables.trigger import CronTriggerTimetable
 
 from btc_pipeline_contract import STAGES, make_run_context
 from btc_worker_client import execute_worker_stage, reload_candidate
+from btc_activation_approval import verify_activation_approval
 
 PHASE2_ENABLED = os.environ.get("BTC_PIPELINE_PHASE2_ENABLED", "").lower() == "true"
 
@@ -42,7 +43,9 @@ def activate_registered_candidate(registration):
         raise AirflowSkipException("Phase 2 model activation is disabled pending approval.")
     if not isinstance(registration, dict) or not registration.get("model_version"):
         raise ValueError("Registration task did not return a model version")
-    return reload_candidate(registration["model_version"])
+    context = get_current_context()["ti"].xcom_pull(task_ids="prepare_run")
+    version = verify_activation_approval(registration, context)
+    return reload_candidate(version)
 
 
 @dag(

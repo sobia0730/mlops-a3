@@ -1,0 +1,13 @@
+# Future activation-only override. Do not apply until deployment approval.
+# The human-controlled directory must already exist and be protected on the host.
+services:
+  airflow-scheduler:
+    environment:
+      BTC_ACTIVATION_APPROVAL_DIR: /run/btc-approvals
+    volumes:
+      - type: bind
+        source: ./approvals
+        target: /run/btc-approvals
+        read_only: true
+        bind:
+          create_host_path: false
