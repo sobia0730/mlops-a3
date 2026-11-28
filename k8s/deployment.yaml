@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: btc-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: btc-api
+  template:
+    metadata:
+      labels:
+        app: btc-api
+    spec:
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: btc-api
+          image: btc-api:k8s
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 5000
+          envFrom:
+            - configMapRef:
+                name: btc-api-config
+            - secretRef:
+                name: btc-api-secret
+          volumeMounts:
+            - name: models
+              mountPath: /app/models
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: btc-models-pvc

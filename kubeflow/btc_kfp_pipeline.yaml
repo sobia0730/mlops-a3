@@ -1,0 +1,137 @@
+# PIPELINE DEFINITION
+# Name: btc-forecast-pipeline
+# Description: Ingest BTC-USD data, generate features, train 7-day model.
+# Inputs:
+#    start_date: str [Default: '2015-01-01']
+components:
+  comp-generate-features:
+    executorLabel: exec-generate-features
+    inputDefinitions:
+      artifacts:
+        raw:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      artifacts:
+        processed:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+  comp-ingest-data:
+    executorLabel: exec-ingest-data
+    inputDefinitions:
+      parameters:
+        start_date:
+          parameterType: STRING
+    outputDefinitions:
+      artifacts:
+        raw:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+  comp-train-model:
+    executorLabel: exec-train-model
+    inputDefinitions:
+      artifacts:
+        processed:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      artifacts:
+        model:
+          artifactType:
+            schemaTitle: system.Model
+            schemaVersion: 0.0.1
+deploymentSpec:
+  executors:
+    exec-generate-features:
+      container:
+        args:
+        - mkdir -p $(dirname $1) && export ARTIFACT_ROOT=/app/models && python -m
+          src.preprocess --raw $(cat $0) > $1 && python -m src.features --data $(cat
+          $1)
+        - '{{$.inputs.artifacts[''raw''].path}}'
+        - '{{$.outputs.artifacts[''processed''].path}}'
+        command:
+        - sh
+        - -c
+        image: btc-api:k8s
+    exec-ingest-data:
+      container:
+        args:
+        - mkdir -p $(dirname $1) && export ARTIFACT_ROOT=/app/models && python -m
+          src.etl_fetch --start $0 > $1
+        - '{{$.inputs.parameters[''start_date'']}}'
+        - '{{$.outputs.artifacts[''raw''].path}}'
+        command:
+        - sh
+        - -c
+        image: btc-api:k8s
+    exec-train-model:
+      container:
+        args:
+        - mkdir -p $(dirname $1) && export ARTIFACT_ROOT=/app/models && python -m
+          src.train_forecast --data $(cat $0) > $1
+        - '{{$.inputs.artifacts[''processed''].path}}'
+        - '{{$.outputs.artifacts[''model''].path}}'
+        command:
+        - sh
+        - -c
+        image: btc-api:k8s
+pipelineInfo:
+  description: Ingest BTC-USD data, generate features, train 7-day model.
+  name: btc-forecast-pipeline
+root:
+  dag:
+    tasks:
+      generate-features:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-generate-features
+        dependentTasks:
+        - ingest-data
+        inputs:
+          artifacts:
+            raw:
+              taskOutputArtifact:
+                outputArtifactKey: raw
+                producerTask: ingest-data
+        taskInfo:
+          name: generate-features
+      ingest-data:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-ingest-data
+        inputs:
+          parameters:
+            start_date:
+              componentInputParameter: start_date
+        taskInfo:
+          name: ingest-data
+      train-model:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-train-model
+        dependentTasks:
+        - generate-features
+        inputs:
+          artifacts:
+            processed:
+              taskOutputArtifact:
+                outputArtifactKey: processed
+                producerTask: generate-features
+        taskInfo:
+          name: train-model
+  inputDefinitions:
+    parameters:
+      start_date:
+        defaultValue: '2015-01-01'
+        isOptional: true
+        parameterType: STRING
+schemaVersion: 2.1.0
+sdkVersion: kfp-2.18.2
